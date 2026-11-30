@@ -69,5 +69,5 @@ python nora_embedding_model_selection.py --text-col <user message column> --labe
 
 python nora_embedding_model_selection.py --text-col user_message --label-col intent
 
-
+python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
 

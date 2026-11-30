@@ -50,4 +50,10 @@ Validate Key Vault least privilege and scan source/configuration for shared cred
 Create user × Function App × resource × entry/exit access-control matrix.
 
 
+#####
+python -m pip install sentence-transformers fastembed --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
+python nora_embedding_model_selection.py --text-col <message column> --label-col <L1 column>
+
+
+
 

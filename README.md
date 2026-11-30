@@ -55,5 +55,19 @@ python -m pip install sentence-transformers fastembed --index-url https://pypi.o
 python nora_embedding_model_selection.py --text-col <message column> --label-col <L1 column>
 
 
+#######
+
+python -m pip install sentence-transformers fastembed --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
+
+python -c "import pandas as pd; print(pd.read_csv(r'C:\Datascience\all_cids_with_agent_response.csv', nrows=5).columns.tolist())"
+
+
+python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
+
+
+python nora_embedding_model_selection.py --text-col user_message --label-col intent
+
+
+
 
 

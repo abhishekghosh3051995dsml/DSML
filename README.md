@@ -75,3 +75,8 @@ python nora_embedding_model_selection.py --text-col <user message column> --labe
 ####
 
 python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
+
+
+#######
+
+Move-Item "$env:USERPROFILE\OneDrive - T-Mobile USA\Downloads\nora_embedding_model_selection.py" C:\Datascience\

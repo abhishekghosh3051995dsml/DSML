@@ -64,14 +64,10 @@ python -c "import pandas as pd; print(pd.read_csv(r'C:\Datascience\all_cids_with
 
 python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
 
-
-python nora_embedding_model_selection.py --text-col user_message --label-col intent
-
 python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
 
+
 python nora_embedding_model_selection.py --text-col user_message --label-col intent
-
-
 
 
 

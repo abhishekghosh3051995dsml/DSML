@@ -1,0 +1,130 @@
+# %%
+import argparse
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+log = logging.getLogger("pypi_model_check")
+
+PROBE_TEXTS = ["customer reports no signal at home", "please change the plan to unlimited data"]
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--packages", nargs="+", default=["gt-all-minilm-l6-v2", "pyduck-janitor-embeddings"])
+    p.add_argument("--work-dir", default=r"C:\Datascience\pypi_models")
+    p.add_argument("--out-dir", default=r"C:\Datascience\nora_model_availability")
+    p.add_argument("--index-url", default="https://pypi.org/simple")
+    p.add_argument("--trusted-hosts", nargs="+", default=["pypi.org", "files.pythonhosted.org"])
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--log-level", default="INFO")
+    args, _ = p.parse_known_args()
+    return args
+
+
+args = parse_args()
+logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+work = Path(args.work_dir)
+out = Path(args.out_dir)
+work.mkdir(parents=True, exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
+
+
+# %% download wheels from PyPI (binary only, nothing executed)
+def download_wheel(pkg, dest):
+    cmd = [sys.executable, "-m", "pip", "download", pkg, "--no-deps", "--only-binary", ":all:",
+           "-d", str(dest), "--index-url", args.index_url]
+    for host in args.trusted_hosts:
+        cmd += ["--trusted-host", host]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    wheels = sorted(dest.glob("*.whl"))
+    if proc.returncode or not wheels:
+        tail = (proc.stderr or proc.stdout).strip().splitlines()
+        raise RuntimeError(tail[-1] if tail else "pip download failed")
+    return wheels[-1]
+
+
+# %% locate model folders inside the wheel
+def model_dirs(root):
+    found = []
+    for cfg in root.rglob("config.json"):
+        folder = cfg.parent
+        safetensors = list(folder.glob("*.safetensors"))
+        pickled = list(folder.glob("*.bin")) + list(folder.glob("*.pt"))
+        if safetensors or pickled:
+            found.append((folder, safetensors, pickled))
+    return found
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# %% load each bundled model offline and encode
+rows = []
+for pkg in args.packages:
+    dest = work / pkg
+    shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True)
+    base = {"package": pkg}
+    try:
+        wheel = download_wheel(pkg, dest)
+        base |= {"wheel": wheel.name, "wheel_mb": round(wheel.stat().st_size / 1e6, 1)}
+        log.info("%s: downloaded %s (%.1f MB)", pkg, wheel.name, base["wheel_mb"])
+        extract = dest / "extracted"
+        with zipfile.ZipFile(wheel) as zf:
+            zf.extractall(extract)
+        dirs = model_dirs(extract)
+        if not dirs:
+            rows.append(base | {"loaded": False, "error": "no model folder (config.json + weights) inside wheel"})
+            continue
+        for folder, safetensors, pickled in dirs:
+            row = base | {"model_folder": str(folder.relative_to(extract))}
+            if not safetensors:
+                rows.append(row | {"loaded": False, "error": "pickle weights only (.bin/.pt); skipped for safety"})
+                continue
+            row["weights_sha256"] = sha256(safetensors[0])
+            try:
+                from sentence_transformers import SentenceTransformer
+                t0 = time.perf_counter()
+                model = SentenceTransformer(str(folder), device="cpu")
+                emb = model.encode(PROBE_TEXTS, normalize_embeddings=True)
+                row |= {"loaded": True, "dim": int(emb.shape[1]),
+                        "load_and_encode_secs": round(time.perf_counter() - t0, 1),
+                        "cosine_probe_pair": round(float(emb[0] @ emb[1]), 4)}
+            except Exception as exc:
+                row |= {"loaded": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            rows.append(row)
+            log.info("%s: %s loaded=%s %s", pkg, row["model_folder"], row["loaded"], row.get("error", ""))
+    except Exception as exc:
+        rows.append(base | {"loaded": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+        log.warning("%s: %s", pkg, exc)
+    finally:
+        if not args.keep:
+            shutil.rmtree(dest, ignore_errors=True)
+
+# %% report
+import pandas as pd
+
+table = pd.DataFrame(rows)
+table.to_csv(out / "pypi_model_check.csv", index=False, encoding="utf-8-sig")
+pd.set_option("display.width", 220)
+pd.set_option("display.max_colwidth", 70)
+cols = [c for c in ["package", "wheel_mb", "model_folder", "loaded", "dim", "load_and_encode_secs", "error"] if c in table]
+print(table[cols].to_string(index=False))
+log.info("usable via PyPI: %d of %d", int(table["loaded"].fillna(False).sum()), len(table))
+log.info("saved %s", out / "pypi_model_check.csv")

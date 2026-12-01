@@ -1,0 +1,536 @@
+# %%
+import argparse
+import csv
+import io
+import json
+import logging
+import os
+import re
+import zipfile
+from collections import Counter
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from scipy import sparse
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+from sklearn.preprocessing import normalize
+
+try:
+    from rapidfuzz.distance import Levenshtein
+
+    def similarity(a, b):
+        return Levenshtein.normalized_similarity(a, b)
+except ImportError:
+    def similarity(a, b):
+        return SequenceMatcher(None, a, b).ratio()
+
+log = logging.getLogger("cid_eda")
+
+
+@dataclass(frozen=True)
+class Settings:
+    sniff_bytes: int = 2_000_000
+    chunk_rows: int = 50_000
+    role_sample: int = 20_000
+    parse_success: float = 0.95
+    text_min_median_words: float = 4.0
+    id_max_length_cv: float = 0.15
+    category_max_levels: int = 200
+    json_sample: int = 5_000
+    json_max_depth: int = 6
+    examples: int = 3
+    top_n: int = 25
+    context_docs: int = 50_000
+    max_doc_tokens: int = 64
+    context_window: int = 2
+    context_min_count: int = 5
+    context_dims: int = 100
+    canonical_min_len: int = 3
+    variant_min_count: int = 2
+    variant_max_ratio: float = 0.2
+    spelling_min_len: int = 5
+    spelling_similarity: float = 0.85
+    spelling_strict_similarity: float = 0.92
+    spelling_min_cosine: float = 0.40
+    abbrev_max_len: int = 4
+    abbrev_min_cosine: float = 0.60
+    random_state: int = 42
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--data-dir", default=os.environ.get("NORA_DATA_DIR"))
+    p.add_argument("--input", default=os.environ.get("NORA_INPUT"))
+    p.add_argument("--out-dir", default=os.environ.get("NORA_OUTPUT_DIR"))
+    p.add_argument("--key-col", default=os.environ.get("NORA_KEY_COL"))
+    p.add_argument("--log-level", default="INFO")
+    args, _ = p.parse_known_args()
+    return args
+
+
+args = parse_args()
+cfg = Settings()
+logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+pd.set_option("display.width", 220)
+pd.set_option("display.max_columns", 50)
+pd.set_option("display.max_colwidth", 80)
+
+base_dir = Path(args.data_dir) if args.data_dir else (Path(r"C:\Datascience") if os.name == "nt" else Path.cwd() / "data")
+if args.input:
+    src = Path(args.input)
+else:
+    files = sorted((f for f in base_dir.glob("*") if f.suffix.lower() in (".csv", ".zip")),
+                   key=lambda f: f.stat().st_mtime, reverse=True)
+    if not files:
+        raise FileNotFoundError(f"no .csv/.zip in {base_dir}; set --input or NORA_INPUT")
+    src = files[0]
+out = Path(args.out_dir) if args.out_dir else base_dir / f"{src.stem}_eda"
+for sub in ("tables", "charts"):
+    (out / sub).mkdir(parents=True, exist_ok=True)
+log.info("input=%s output=%s", src, out)
+
+
+def save(frame, name):
+    frame.to_csv(out / "tables" / f"{name}.csv", index=False, encoding="utf-8-sig")
+
+
+# %% data collection
+def raw_head(path, n_bytes):
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            member = next(m for m in zf.infolist() if not m.is_dir())
+            with zf.open(member) as fh:
+                return fh.read(n_bytes)
+    with open(path, "rb") as fh:
+        return fh.read(n_bytes)
+
+
+def detect_encoding(sample):
+    for enc in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            sample.decode(enc)
+            return enc
+        except UnicodeDecodeError as exc:
+            if exc.start > len(sample) - 4:
+                return enc
+    return "latin-1"
+
+
+head = raw_head(src, cfg.sniff_bytes)
+encoding = detect_encoding(head)
+try:
+    delimiter = csv.Sniffer().sniff(head.decode(encoding, errors="replace").splitlines()[0]).delimiter
+except csv.Error:
+    delimiter = ","
+
+chunks = []
+for chunk in pd.read_csv(src, sep=delimiter, encoding=encoding, dtype=str, keep_default_na=False, na_values=[""],
+                         compression="infer", on_bad_lines="warn", chunksize=cfg.chunk_rows):
+    chunks.append(chunk)
+raw = pd.concat(chunks, ignore_index=True)
+del chunks
+log.info("loaded %d rows x %d columns (encoding=%s, delimiter=%r)", *raw.shape, encoding, delimiter)
+
+# %% structure
+print(pd.DataFrame({"position": range(1, raw.shape[1] + 1), "column": raw.columns}).to_string(index=False))
+buf = io.StringIO()
+raw.info(buf=buf, memory_usage="deep", show_counts=True)
+(out / "tables" / "df_info_raw.txt").write_text(buf.getvalue(), encoding="utf-8")
+print(buf.getvalue())
+print(raw.head(3).T)
+
+# %% basic cleaning (no rows removed here)
+df = raw.apply(lambda s: s.str.strip())
+df = df.mask(df == "")
+exact_dup_rows = int(df.duplicated().sum())
+log.info("exact duplicate rows (all columns identical): %d", exact_dup_rows)
+
+# %% column roles and data dictionary
+def json_ok(v):
+    try:
+        json.loads(v)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def infer_role(s):
+    vals = s.dropna()
+    if vals.empty:
+        return "empty"
+    if vals.nunique() == 1:
+        return "constant"
+    if len(vals) > cfg.role_sample:
+        vals = vals.sample(cfg.role_sample, random_state=cfg.random_state)
+    n_unique = vals.nunique()
+    lengths = vals.str.len()
+    length_cv = lengths.std() / max(lengths.mean(), 1)
+    looks_json = vals.str[:1].isin(["{", "["])
+    if looks_json.mean() >= cfg.parse_success:
+        probe = vals[looks_json].head(500)
+        if sum(json_ok(v) for v in probe) / len(probe) >= cfg.parse_success:
+            return "json"
+    all_digits = vals.str.fullmatch(r"\d+").mean() >= cfg.parse_success
+    no_space = (~vals.str.contains(r"\s")).mean() >= cfg.parse_success
+    if all_digits and n_unique > cfg.category_max_levels and length_cv <= cfg.id_max_length_cv:
+        return "identifier"
+    if pd.to_numeric(vals, errors="coerce").notna().mean() >= cfg.parse_success:
+        return "boolean" if n_unique == 2 else "numeric"
+    if not all_digits and pd.to_datetime(vals, errors="coerce", format="mixed", utc=True).notna().mean() >= cfg.parse_success:
+        return "datetime"
+    if no_space and n_unique > cfg.category_max_levels and length_cv <= cfg.id_max_length_cv:
+        return "identifier"
+    if vals.str.split().str.len().median() >= cfg.text_min_median_words:
+        return "free_text"
+    if n_unique <= cfg.category_max_levels:
+        return "categorical"
+    return "short_text"
+
+
+def json_paths(series):
+    vals = series.dropna()
+    vals = vals.sample(min(len(vals), cfg.json_sample), random_state=cfg.random_state)
+    counter = Counter()
+
+    def walk(obj, prefix, depth, found):
+        if depth > cfg.json_max_depth:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                path = f"{prefix}.{k}" if prefix else k
+                found.add(path)
+                walk(v, path, depth + 1, found)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, f"{prefix}[]", depth + 1, found)
+
+    for v in vals:
+        try:
+            found = set()
+            walk(json.loads(v), "", 0, found)
+            counter.update(found)
+        except (ValueError, TypeError):
+            pass
+    return pd.DataFrame([(p, n, round(n / len(vals), 4)) for p, n in counter.most_common()],
+                        columns=["path", "records", "share"])
+
+
+dictionary, json_frames = [], []
+for c in df.columns:
+    s = df[c]
+    role = infer_role(s)
+    lengths = s.dropna().str.len()
+    examples = s.dropna().drop_duplicates().head(cfg.examples).str[:150].tolist()
+    entry = {"column": c, "role": role, "non_null": int(s.notna().sum()), "null_pct": round(100 * s.isna().mean(), 2),
+             "n_unique": int(s.nunique()), "len_median": float(lengths.median()) if len(lengths) else 0,
+             "len_max": int(lengths.max()) if len(lengths) else 0,
+             "examples": " || ".join(examples)}
+    if role in ("categorical", "boolean"):
+        top = s.value_counts().head(cfg.top_n)
+        entry["top_values"] = " | ".join(f"{k} ({v})" for k, v in top.items())
+    if role == "json":
+        paths = json_paths(s)
+        paths.insert(0, "column", c)
+        json_frames.append(paths)
+        entry["top_values"] = " | ".join(paths["path"].head(cfg.top_n))
+    dictionary.append(entry)
+dictionary = pd.DataFrame(dictionary)
+roles = dictionary.set_index("column")["role"]
+save(dictionary, "01_data_dictionary")
+save(pd.concat(json_frames, ignore_index=True) if json_frames else pd.DataFrame(), "02_json_paths")
+print(dictionary.drop(columns=["examples"]).to_string(index=False))
+
+# %% CID integrity
+if args.key_col:
+    key = args.key_col
+else:
+    ids = dictionary[dictionary.role == "identifier"]
+    if ids.empty:
+        raise ValueError("no identifier-like column found; pass --key-col")
+    key = ids.sort_values(["n_unique", "null_pct"], ascending=[False, True]).iloc[0]["column"]
+log.info("CID column: %s", key)
+
+null_key = int(df[key].isna().sum())
+df = df[df[key].notna()].copy()
+df["_row"] = np.arange(len(df))
+group_size = df.groupby(key)[key].transform("size")
+dupes = df[group_size > 1]
+value_cols = [c for c in df.columns if c not in (key, "_row")]
+
+exact_in_cid = int(dupes.duplicated(subset=[key] + value_cols).sum())
+conflict_cols = []
+if not dupes.empty:
+    for c in value_cols:
+        varying = dupes.groupby(key)[c].nunique(dropna=False)
+        conflict_cols.append({"column": c, "cids_with_different_values": int((varying > 1).sum())})
+conflict_cols = pd.DataFrame(conflict_cols, columns=["column", "cids_with_different_values"]).sort_values(
+    "cids_with_different_values", ascending=False)
+save(conflict_cols, "03_cid_duplicate_conflicts_by_column")
+
+time_cols = list(roles[roles == "datetime"].index)
+df["_filled"] = df[value_cols].notna().sum(axis=1)
+order = ["_filled"] + ([f"_ts_{time_cols[0]}"] if time_cols else []) + ["_row"]
+if time_cols:
+    df[f"_ts_{time_cols[0]}"] = pd.to_datetime(df[time_cols[0]], errors="coerce", format="mixed", utc=True)
+ascending = [False] + ([False] if time_cols else []) + [True]
+clean = (df.sort_values(order, ascending=ascending)
+           .drop_duplicates(subset=key, keep="first")
+           .sort_values("_row")
+           .drop(columns=[c for c in df.columns if c.startswith("_")]))
+
+cid_report = pd.DataFrame([
+    ("rows_loaded", len(raw)), ("rows_with_null_cid", null_key), ("unique_cids", clean[key].nunique()),
+    ("cids_with_more_than_one_row", int(dupes[key].nunique())), ("extra_rows_exact_copies", exact_in_cid),
+    ("extra_rows_with_different_values", int(len(dupes) - dupes[key].nunique() - exact_in_cid)),
+    ("rows_after_cid_dedup", len(clean)),
+    ("keep_rule", "most filled columns" + (f", then latest {time_cols[0]}" if time_cols else "") + ", then first seen"),
+], columns=["measure", "value"])
+save(cid_report, "04_cid_integrity")
+save(df.groupby(key).size().rename("rows").reset_index().sort_values("rows", ascending=False), "05_rows_per_cid_raw")
+print(cid_report.to_string(index=False))
+assert clean[key].is_unique
+
+# %% text cleaning and learned spelling / abbreviation normalisation
+text_cols = list(roles[roles == "free_text"].index)
+MASKS = [
+    (re.compile(r"<[^>]{1,50}>"), " "),
+    (re.compile(r"https?://\S+|www\.\S+", re.I), " urltoken "),
+    (re.compile(r"\S+@\S+\.\w+"), " emailtoken "),
+    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), " idtoken "),
+    (re.compile(r"\d{7,}"), " longnumtoken "),
+    (re.compile(r"\d+"), " numtoken "),
+]
+TOKEN = re.compile(r"[a-z]+")
+
+
+def base_clean(series):
+    s = series.fillna("").str.lower()
+    for pattern, repl in MASKS:
+        s = s.str.replace(pattern, repl, regex=True)
+    return s.str.replace(r"\s+", " ", regex=True).str.strip()
+
+
+cleaned = {c: base_clean(clean[c]) for c in text_cols}
+docs = pd.concat(list(cleaned.values()), ignore_index=True) if cleaned else pd.Series(dtype=str)
+tokenised = docs.map(TOKEN.findall)
+counts = Counter(t for toks in tokenised for t in toks)
+log.info("text columns: %s | vocabulary %d tokens", text_cols, len(counts))
+
+ctx_vocab = [t for t, n in counts.items() if n >= cfg.context_min_count]
+index = {t: i for i, t in enumerate(ctx_vocab)}
+pairs_a, pairs_b = [], []
+sample_docs = tokenised.sample(min(len(tokenised), cfg.context_docs), random_state=cfg.random_state)
+for toks in sample_docs:
+    ids = np.fromiter((index.get(t, -1) for t in toks[:cfg.max_doc_tokens]), dtype=np.int32)
+    for k in range(1, cfg.context_window + 1):
+        if len(ids) <= k:
+            break
+        left, right = ids[:-k], ids[k:]
+        ok = (left >= 0) & (right >= 0)
+        pairs_a += [left[ok], right[ok]]
+        pairs_b += [right[ok], left[ok]]
+rows_i = np.concatenate(pairs_a) if pairs_a else np.array([], dtype=np.int32)
+cols_i = np.concatenate(pairs_b) if pairs_b else np.array([], dtype=np.int32)
+
+embedding = {}
+dims = min(cfg.context_dims, len(ctx_vocab) - 1)
+if len(rows_i) and dims >= 2:
+    co = sparse.coo_matrix((np.ones(len(rows_i), dtype=np.float32), (rows_i, cols_i)),
+                           shape=(len(ctx_vocab), len(ctx_vocab))).tocsr()
+    co.sum_duplicates()
+    total = co.sum()
+    row_sum = np.asarray(co.sum(axis=1)).ravel()
+    col_sum = np.asarray(co.sum(axis=0)).ravel()
+    coo = co.tocoo()
+    pmi = np.log(coo.data * total / (row_sum[coo.row] * col_sum[coo.col]))
+    keep = pmi > 0
+    ppmi = sparse.csr_matrix((pmi[keep], (coo.row[keep], coo.col[keep])), shape=co.shape)
+    vectors = normalize(TruncatedSVD(dims, random_state=cfg.random_state).fit_transform(ppmi))
+    embedding = {t: vectors[i] for t, i in index.items()}
+log.info("context vectors: %d tokens x %d dims", len(embedding), dims if embedding else 0)
+
+
+def cosine(a, b):
+    return float(embedding[a] @ embedding[b]) if a in embedding and b in embedding else None
+
+
+def is_subsequence(short, long):
+    it = iter(long)
+    return all(ch in it for ch in short)
+
+
+def prefix_extension(a, b):
+    short, long = sorted((a, b), key=len)
+    return len(long) - len(short) >= 2 and long.endswith(short)
+
+
+pool = [t for t, n in counts.items() if n >= cfg.context_min_count and len(t) >= cfg.canonical_min_len]
+by_shape, by_letter = {}, {}
+for t in pool:
+    by_shape.setdefault((t[0], len(t)), []).append(t)
+    if t in embedding:
+        by_letter.setdefault(t[0], []).append(t)
+letter_matrix = {k: (v, np.vstack([embedding[t] for t in v])) for k, v in by_letter.items()}
+vowels = set("aeiou")
+
+mapping = []
+for tok, n in counts.items():
+    if n < cfg.variant_min_count or tok in ENGLISH_STOP_WORDS:
+        continue
+    best = None
+    if len(tok) >= cfg.spelling_min_len:
+        for length in range(len(tok) - 2, len(tok) + 3):
+            for cand in by_shape.get((tok[0], length), []):
+                if cand == tok or counts[cand] * cfg.variant_max_ratio < n or prefix_extension(tok, cand):
+                    continue
+                sim = similarity(tok, cand)
+                if sim < cfg.spelling_similarity:
+                    continue
+                cos = cosine(tok, cand)
+                if sim >= cfg.spelling_strict_similarity or (cos is not None and cos >= cfg.spelling_min_cosine):
+                    score = sim + (cos or 0)
+                    if best is None or score > best[-1]:
+                        best = (cand, "spelling", round(sim, 3), cos, score)
+    elif len(tok) <= cfg.abbrev_max_len and tok in embedding and tok[0] in letter_matrix:
+        names, mat = letter_matrix[tok[0]]
+        sims = mat @ embedding[tok]
+        for i in np.argsort(-sims):
+            cand, cos = names[i], float(sims[i])
+            if cos < cfg.abbrev_min_cosine:
+                break
+            if len(cand) >= len(tok) + 2 and (is_subsequence(tok, cand) or not (set(tok[1:]) & vowels)):
+                best = (cand, "abbreviation", None, cos, cos)
+                break
+    if best:
+        cand, kind, sim, cos, _ = best
+        mapping.append({"variant": tok, "canonical": cand, "type": kind, "variant_count": n,
+                        "canonical_count": counts[cand], "string_similarity": sim,
+                        "context_cosine": None if cos is None else round(cos, 3)})
+
+norm_map = pd.DataFrame(mapping, columns=["variant", "canonical", "type", "variant_count", "canonical_count",
+                                          "string_similarity", "context_cosine"])
+lookup = dict(zip(norm_map.variant, norm_map.canonical))
+for v in list(lookup):
+    seen = {v}
+    while lookup[v] in lookup and lookup[v] not in seen:
+        seen.add(lookup[v])
+        lookup[v] = lookup[lookup[v]]
+norm_map["canonical"] = norm_map["variant"].map(lookup)
+norm_map["canonical_count"] = norm_map["canonical"].map(counts)
+norm_map = norm_map.sort_values("variant_count", ascending=False)
+save(norm_map, "06_learned_normalisation_map")
+log.info("learned normalisation pairs: %d (spelling %d, abbreviation %d)", len(norm_map),
+         int((norm_map.type == "spelling").sum()), int((norm_map.type == "abbreviation").sum()))
+print(norm_map.head(cfg.top_n).to_string(index=False))
+
+for c in text_cols:
+    clean[f"{c}_normalised"] = cleaned[c].map(lambda t: " ".join(lookup.get(w, w) for w in TOKEN.findall(t)))
+
+# %% exploratory analysis on the CID-level data
+text_rows, term_rows = [], []
+for c in text_cols:
+    raw_words = clean[c].fillna("").str.split().str.len()
+    normed = clean[f"{c}_normalised"]
+    text_rows.append({
+        "column": c, "non_null": int(clean[c].notna().sum()),
+        "words_median": float(raw_words.median()), "words_p90": float(raw_words.quantile(.9)),
+        "words_max": int(raw_words.max()),
+        "same_text_across_cids_share": round(1 - normed.nunique() / max(len(normed), 1), 4),
+        "vocab_before": len({w for t in cleaned[c] for w in TOKEN.findall(t)}),
+        "vocab_after": len({w for t in normed for w in t.split()}),
+    })
+    top = Counter(w for t in normed for w in t.split() if w not in ENGLISH_STOP_WORDS).most_common(cfg.top_n)
+    term_rows += [{"column": c, "term": w, "count": n} for w, n in top]
+text_summary = pd.DataFrame(text_rows)
+save(text_summary, "07_text_summary")
+save(pd.DataFrame(term_rows), "08_top_terms_normalised")
+print(text_summary.to_string(index=False))
+
+cat_rows = []
+for c in roles[roles.isin(["categorical", "boolean"])].index:
+    for v, n in clean[c].value_counts(dropna=False).head(cfg.top_n).items():
+        cat_rows.append({"column": c, "value": v, "cids": n, "share": round(n / len(clean), 4)})
+save(pd.DataFrame(cat_rows), "09_categorical_distribution")
+
+time_rows = []
+for c in time_cols:
+    ts = pd.to_datetime(clean[c], errors="coerce", format="mixed", utc=True)
+    for day, n in ts.dt.floor("D").value_counts().sort_index().items():
+        time_rows.append({"column": c, "day": day.date(), "cids": n})
+save(pd.DataFrame(time_rows), "10_daily_volume")
+
+# %% visualise
+INK, MARK, GRID = "#333333", "#2a6fdb", "#e5e5e5"
+plt.rcParams.update({"axes.edgecolor": GRID, "axes.labelcolor": INK, "xtick.color": INK, "ytick.color": INK,
+                     "axes.grid": True, "grid.color": GRID, "axes.axisbelow": True,
+                     "axes.spines.top": False, "axes.spines.right": False, "font.size": 9})
+
+
+def savefig(fig, name):
+    fig.tight_layout()
+    fig.savefig(out / "charts" / f"{name}.png", dpi=150)
+    plt.close(fig)
+
+
+d = dictionary.sort_values("null_pct")
+fig, ax = plt.subplots(figsize=(8, max(3, 0.3 * len(d))))
+ax.barh(d["column"], d["null_pct"], color=MARK, height=0.6)
+ax.set_xlabel("null %")
+ax.set_title("Null share by column (raw)", loc="left")
+savefig(fig, "01_null_share")
+
+per_cid = df.groupby(key).size()
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.hist(per_cid, bins=min(50, per_cid.nunique()), color=MARK)
+ax.set_yscale("log")
+ax.set_xlabel(f"rows per {key} (raw)")
+ax.set_ylabel(f"{key} count (log)")
+ax.set_title(f"Rows per {key} before de-duplication", loc="left")
+savefig(fig, "02_rows_per_cid_raw")
+
+for c in text_cols:
+    words = clean[c].fillna("").str.split().str.len()
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.hist(words.clip(upper=words.quantile(.99)), bins=60, color=MARK)
+    ax.set_xlabel("words (clipped at p99)")
+    ax.set_ylabel(f"{key} count")
+    ax.set_title(f"{c}: length per {key}", loc="left")
+    savefig(fig, f"03_text_length_{c}")
+
+if not norm_map.empty:
+    top = norm_map.head(cfg.top_n)[::-1]
+    fig, ax = plt.subplots(figsize=(8, max(3, 0.3 * len(top))))
+    ax.barh(top["variant"] + " → " + top["canonical"], top["variant_count"], color=MARK, height=0.6)
+    ax.set_xlabel("occurrences replaced")
+    ax.set_title("Learned spelling / abbreviation merges", loc="left")
+    savefig(fig, "04_normalisation_merges")
+
+for c in roles[roles == "categorical"].index:
+    vc = clean[c].value_counts().head(cfg.top_n)[::-1]
+    fig, ax = plt.subplots(figsize=(8, max(3, 0.3 * len(vc))))
+    ax.barh(vc.index.astype(str).str[:60], vc.values, color=MARK, height=0.6)
+    ax.set_xlabel(f"{key} count")
+    ax.set_title(f"{c}: top values", loc="left")
+    savefig(fig, f"05_categorical_{c}")
+
+# %% save CID-level dataset for the data science stage
+clean_path = out / f"{src.stem}_cid_clean.csv"
+clean.to_csv(clean_path, index=False, encoding="utf-8-sig")
+summary = {
+    "input": str(src), "encoding": encoding, "delimiter": delimiter,
+    "rows_raw": len(raw), "columns": raw.shape[1], "cid_column": key, "unique_cids": int(clean[key].nunique()),
+    "rows_clean": len(clean), "roles": roles.value_counts().to_dict(),
+    "columns_by_role": {r: list(roles[roles == r].index) for r in roles.unique()},
+    "text_columns": text_cols, "normalisation_pairs": len(norm_map), "clean_file": str(clean_path),
+}
+(out / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+print(json.dumps(summary, indent=2, default=str))
+log.info("done: %s", out)

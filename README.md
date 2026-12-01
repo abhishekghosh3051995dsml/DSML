@@ -66,3 +66,7 @@ python -m pip install umap-learn --index-url https://pypi.org/simple --trusted-h
 
 python -c "import sentence_transformers, umap; print('ok', sentence_transformers.__version__, umap.__version__)"
 
+
+#########—-====#####
+
+python -m pip install gt-all-minilm-l6-v2 --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org

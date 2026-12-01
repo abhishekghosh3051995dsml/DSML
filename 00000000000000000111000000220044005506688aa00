@@ -1,0 +1,260 @@
+# %%
+import argparse
+import importlib.metadata as md
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import http.client
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+http.client._MAXHEADERS = 1000
+
+try:
+    import truststore
+    truststore.inject_into_ssl()
+    TLS = "os certificate store"
+except ImportError:
+    TLS = "python certifi bundle"
+
+log = logging.getLogger("model_availability")
+
+OS_PROXIES = urllib.request.getproxies()
+for scheme in ("http", "https"):
+    if OS_PROXIES.get(scheme) and not os.environ.get(f"{scheme.upper()}_PROXY"):
+        os.environ[f"{scheme.upper()}_PROXY"] = OS_PROXIES[scheme]
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+ST_MODELS = [
+    "sentence-transformers/all-MiniLM-L6-v2",
+    "sentence-transformers/all-mpnet-base-v2",
+    "sentence-transformers/multi-qa-mpnet-base-cos-v1",
+    "sentence-transformers/clip-ViT-B-32-multilingual-v1",
+    "BAAI/bge-small-en-v1.5",
+    "ibm-granite/granite-embedding-small-english-r2",
+    "Alibaba-NLP/gte-modernbert-base",
+    "google/embeddinggemma-300m",
+    "Qwen/Qwen3-Embedding-0.6B",
+]
+FASTEMBED_MODELS = ["BAAI/bge-small-en-v1.5", "sentence-transformers/all-MiniLM-L6-v2", "nomic-ai/nomic-embed-text-v1.5"]
+OLLAMA_MODELS = ["all-minilm", "nomic-embed-text", "embeddinggemma", "qwen3-embedding:0.6b"]
+HF_ENDPOINTS = ["https://huggingface.co", "https://hf-mirror.com"]
+MODELSCOPE = "https://www.modelscope.cn"
+OLLAMA_REGISTRY = "https://registry.ollama.ai"
+LIBRARIES = ["sentence-transformers", "transformers", "torch", "huggingface-hub", "fastembed", "modelscope", "truststore"]
+PROBE_TEXTS = ["customer reports no signal at home", "please change the plan to unlimited data"]
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out-dir", default=r"C:\Datascience\nora_model_availability")
+    p.add_argument("--cache-dir", default=r"C:\Datascience\model_cache")
+    p.add_argument("--access-only", action="store_true")
+    p.add_argument("--keep-models", action="store_true")
+    p.add_argument("--min-free-gb", type=float, default=3.0)
+    p.add_argument("--timeout", type=float, default=15.0)
+    p.add_argument("--worker", default=None)
+    p.add_argument("--log-level", default="INFO")
+    args, _ = p.parse_known_args()
+    return args
+
+
+# %% worker: loads one model in an isolated process
+def error_chain(exc):
+    chain, seen = [], set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        chain.append(f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}")
+        exc = exc.__cause__ or exc.__context__
+    return " <- ".join(chain)
+
+
+def run_worker(spec):
+    try:
+        load_model(spec)
+    except Exception as exc:
+        log.debug(traceback.format_exc())
+        print(json.dumps({"error": error_chain(exc)}))
+        sys.exit(1)
+
+
+def load_model(spec):
+    os.environ["HF_HOME"] = spec["cache"]
+    if spec.get("endpoint"):
+        os.environ["HF_ENDPOINT"] = spec["endpoint"]
+    t0 = time.perf_counter()
+    if spec["source"] in ("hf", "modelscope"):
+        from sentence_transformers import SentenceTransformer
+        target = spec["model"]
+        if spec["source"] == "modelscope":
+            from modelscope import snapshot_download
+            target = snapshot_download(spec["model"], cache_dir=spec["cache"])
+        model = SentenceTransformer(target, cache_folder=spec["cache"])
+        emb = model.encode(PROBE_TEXTS, normalize_embeddings=True)
+    elif spec["source"] == "fastembed":
+        from fastembed import TextEmbedding
+        model = TextEmbedding(model_name=spec["model"], cache_dir=spec["cache"])
+        emb = list(model.embed(PROBE_TEXTS))
+    else:
+        raise ValueError(spec["source"])
+    secs = time.perf_counter() - t0
+    print(json.dumps({"dim": int(len(emb[0])), "load_and_encode_secs": round(secs, 1)}))
+
+
+args = parse_args()
+if args.worker:
+    run_worker(json.loads(args.worker))
+    sys.exit(0)
+
+logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+out = Path(args.out_dir)
+cache_root = Path(args.cache_dir)
+out.mkdir(parents=True, exist_ok=True)
+cache_root.mkdir(parents=True, exist_ok=True)
+log.info("tls verification via %s", TLS)
+log.info("os proxy settings: %s", {k: v for k, v in OS_PROXIES.items() if k in ("http", "https", "no")} or "none found (direct connection or PAC script)")
+log.info("proxy passed to libraries: https=%s http=%s", os.environ.get("HTTPS_PROXY"), os.environ.get("HTTP_PROXY"))
+
+# %% libraries
+libs = {}
+for name in LIBRARIES:
+    try:
+        libs[name] = md.version(name)
+    except md.PackageNotFoundError:
+        libs[name] = None
+    log.info("library %-22s %s", name, libs[name] or "not installed")
+ollama_bin = shutil.which("ollama")
+log.info("ollama binary: %s", ollama_bin or "not found")
+
+# %% network access per model file
+def http_ok(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "nora-availability", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as r:
+            body = r.read(200_000)
+            ctype = r.headers.get("Content-Type", "")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            snippet = " ".join(body[:150].decode("utf-8", "replace").split())
+            return False, f"{r.status} but not the model file ({ctype}): {snippet}"
+        if isinstance(payload, dict) and payload.get("Code") not in (None, 200):
+            return False, f"{r.status} but source says: {payload.get('Message') or payload.get('Code')}"
+        return True, f"{r.status} genuine json"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        return False, f"{type(e).__name__}: {str(reason)[:150]}"
+
+
+plan = []
+for endpoint in HF_ENDPOINTS:
+    for m in ST_MODELS:
+        ok, why = http_ok(f"{endpoint}/{m}/resolve/main/config.json")
+        plan.append({"source": "hf", "endpoint": endpoint, "model": m, "file_access": ok, "access_detail": why,
+                     "library": "sentence-transformers"})
+for m in ST_MODELS:
+    ok, why = http_ok(f"{MODELSCOPE}/api/v1/models/{m}/repo?Revision=master&FilePath=config.json")
+    plan.append({"source": "modelscope", "endpoint": MODELSCOPE, "model": m, "file_access": ok, "access_detail": why,
+                 "library": "modelscope"})
+for m in FASTEMBED_MODELS:
+    plan.append({"source": "fastembed", "endpoint": "library-managed", "model": m, "file_access": None,
+                 "access_detail": "checked at load", "library": "fastembed"})
+for m in OLLAMA_MODELS:
+    name, _, tag = m.partition(":")
+    ok, why = http_ok(f"{OLLAMA_REGISTRY}/v2/library/{name}/manifests/{tag or 'latest'}",
+                      {"Accept": "application/vnd.docker.distribution.manifest.v2+json"})
+    plan.append({"source": "ollama", "endpoint": OLLAMA_REGISTRY, "model": m, "file_access": ok, "access_detail": why,
+                 "library": "ollama"})
+
+for row in plan:
+    log.info("access %-10s %-24s %-55s %s", row["source"], row["endpoint"].replace("https://", ""), row["model"],
+             row["access_detail"])
+
+# %% full download, load and encode
+def dir_mb(path):
+    return round(sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file()) / 1e6, 1) if Path(path).exists() else 0.0
+
+
+def load_ollama(model):
+    pull = subprocess.run([ollama_bin, "pull", model], capture_output=True, text=True)
+    if pull.returncode:
+        raise RuntimeError(pull.stderr.strip()[-300:])
+    t0 = time.perf_counter()
+    body = json.dumps({"model": model, "input": PROBE_TEXTS}).encode()
+    req = urllib.request.Request("http://localhost:11434/api/embed", data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        emb = json.loads(r.read())["embeddings"]
+    result = {"dim": len(emb[0]), "load_and_encode_secs": round(time.perf_counter() - t0, 1)}
+    if not args.keep_models:
+        subprocess.run([ollama_bin, "rm", model], capture_output=True)
+    return result
+
+
+for row in plan:
+    row.update(loaded=None, dim=None, load_and_encode_secs=None, size_mb=None, error=None)
+    if row["file_access"] is False:
+        row["error"] = f"no access: {row['access_detail']}"
+        continue
+    if args.access_only:
+        continue
+    lib = row["library"]
+    if lib == "ollama":
+        if not ollama_bin:
+            row["error"] = "ollama binary not installed"
+            continue
+    elif not libs.get(lib) or (lib == "modelscope" and not libs.get("sentence-transformers")):
+        row["error"] = f"{lib} not installed"
+        continue
+    free_gb = shutil.disk_usage(cache_root).free / 1e9
+    if free_gb < args.min_free_gb:
+        row["error"] = f"skipped: only {free_gb:.1f} GB free"
+        continue
+
+    log.info("loading %s via %s (%s)", row["model"], row["source"], row["endpoint"])
+    cache = cache_root / f"{row['source']}_{row['model'].replace('/', '_').replace(':', '_')}"
+    try:
+        if lib == "ollama":
+            res = load_ollama(row["model"])
+        else:
+            spec = {"source": row["source"], "model": row["model"], "cache": str(cache),
+                    "endpoint": row["endpoint"] if row["source"] == "hf" else None}
+            proc = subprocess.run([sys.executable, __file__, "--worker", json.dumps(spec)],
+                                  capture_output=True, text=True, timeout=3600)
+            last = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "{}"
+            res = json.loads(last)
+            if proc.returncode or "error" in res:
+                tail = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "worker failed"
+                raise RuntimeError(res.get("error") or tail)
+        row.update(loaded=True, size_mb=dir_mb(cache), **res)
+        if row["source"] == "fastembed":
+            row["file_access"] = True
+    except Exception as exc:
+        row.update(loaded=False, error=str(exc)[:600])
+    finally:
+        if not args.keep_models:
+            shutil.rmtree(cache, ignore_errors=True)
+    log.info("  -> loaded=%s dim=%s secs=%s size_mb=%s %s", row["loaded"], row["dim"],
+             row["load_and_encode_secs"], row["size_mb"], row["error"] or "")
+
+# %% report
+import pandas as pd
+
+table = pd.DataFrame(plan)
+table.to_csv(out / "model_availability.csv", index=False, encoding="utf-8-sig")
+usable = table[table["loaded"] == True]
+summary = {"tls": TLS, "libraries": libs, "ollama_binary": ollama_bin,
+           "usable": usable[["source", "endpoint", "model", "dim", "size_mb"]].to_dict("records")}
+(out / "model_availability.json").write_text(json.dumps(summary, indent=2, default=str))
+
+pd.set_option("display.width", 200)
+print(table[["source", "endpoint", "model", "file_access", "loaded", "dim", "size_mb", "error"]].to_string(index=False))
+log.info("usable models: %d of %d", len(usable), len(table))
+log.info("outputs in %s", out)

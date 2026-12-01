@@ -57,31 +57,12 @@ python nora_embedding_model_selection.py --text-col <message column> --label-col
 
 #######
 
-python -m pip install sentence-transformers fastembed --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
+python -m pip install sentence-transformers --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
 
-python -c "import pandas as pd; print(pd.read_csv(r'C:\Datascience\all_cids_with_agent_response.csv', nrows=5).columns.tolist())"
-
-
-python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
-
-python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
-
-
-python nora_embedding_model_selection.py --text-col user_message --label-col intent
-
-python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
-
+##
+python -m pip install umap-learn --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
 
 ####
 
-python nora_embedding_model_selection.py --text-col <user message column> --label-col <intent column>
+python -c "import sentence_transformers, umap; print('ok', sentence_transformers.__version__, umap.__version__)"
 
-
-#######
-
-Move-Item "$env:USERPROFILE\OneDrive - T-Mobile USA\Downloads\nora_embedding_model_selection.py" C:\Datascience\
-
-
-#####
-
-python -m pip install sentence-transformers fastembed modelscope truststore --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org

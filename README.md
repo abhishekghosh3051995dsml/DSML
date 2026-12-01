@@ -80,3 +80,8 @@ python nora_embedding_model_selection.py --text-col <user message column> --labe
 #######
 
 Move-Item "$env:USERPROFILE\OneDrive - T-Mobile USA\Downloads\nora_embedding_model_selection.py" C:\Datascience\
+
+
+#####
+
+python -m pip install sentence-transformers fastembed modelscope truststore --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org

@@ -70,3 +70,8 @@ python -c "import sentence_transformers, umap; print('ok', sentence_transformers
 #########—-====#####
 
 python -m pip install gt-all-minilm-l6-v2 --index-url https://pypi.org/simple --trusted-host pypi.org --trusted-host files.pythonhosted.org
+
+
+######instruct####
+Services and applications that are running in the background in the Azure VM or on the Azure Form pre-operators. So to see whether the system, whether the interfaces or the application is running, it will also monitor the memory footprint and all that stuff. Can you look for this Azure control? Application has to be monitored
+
